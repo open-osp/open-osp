@@ -73,6 +73,13 @@ usage() {
                 - Show the user's current grants.
                     $0 dbadmin --show
 
+        apiscan - Check API activity, REST tokens, logins and roles in this deployment's db.
+                Read-only. Adds each report to openosp-api-scan.txt in your home directory.
+                Needs the user created by dbadmin.
+                Examples:
+                - Run the scan.
+                    $0 apiscan
+
 EOF
     exit 1
 }
@@ -128,6 +135,9 @@ case "${COMMAND}" in
         ;;
     dbadmin)
         ./bin/openosp-db-admin-user.sh "$2"
+        ;;
+    apiscan)
+        ./bin/openosp-api-scan.sh
         ;;
     *)
         usage
