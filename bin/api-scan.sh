@@ -7,6 +7,8 @@
 #
 #   docker compose exec db bash bin/api-scan.sh
 #
+# or use "./openosp apiscan", which adds each report to one file in your home folder.
+#
 # The deployment's folder is mounted in the container as /code, so the report is
 # saved there. Signs in with DB_ADMIN_USER and DB_ADMIN_PASSWORD from local.env
 # (created by ./openosp dbadmin).
@@ -33,6 +35,7 @@ Usage: docker compose exec db bash bin/api-scan.sh [options]
 Run it from the OpenOSP folder. It checks the database of that db container.
 
   -o DIR     folder for the output file          (default: current folder)
+             "-o -" prints the report instead of saving it
   -h         show this help
 
 Signs in with DB_ADMIN_USER and DB_ADMIN_PASSWORD from local.env.
@@ -74,7 +77,7 @@ if [ -z "$DB_USER" ] || [ -z "$DB_PASSWORD" ]; then
   echo "DB_ADMIN_USER or DB_ADMIN_PASSWORD is not set in $ENV_FILE." >&2
   echo "Run ./openosp dbadmin on the host to create them. Nothing was run." >&2; exit 2
 fi
-[ -d "$OUT_DIR" ] && [ -w "$OUT_DIR" ] || { echo "Can't write to folder: $OUT_DIR" >&2; exit 2; }
+[ "$OUT_DIR" = - ] || { [ -d "$OUT_DIR" ] && [ -w "$OUT_DIR" ]; } || { echo "Can't write to folder: $OUT_DIR" >&2; exit 2; }
 
 # ---------------------------------------------------------------- queries ---
 
@@ -358,7 +361,12 @@ find_database() {   # sets DB, or stops
 find_database
 
 SERVER=$(hostname)
-OUT="$OUT_DIR/oscar_api_check_${SERVER}_$(date +%Y-%m-%d_%H%M%S).txt"
+if [ "$OUT_DIR" = - ]; then
+  exec 3>&1 1>&2                # keep stdout for the report; progress goes to stderr
+  OUT="$WORK/report"
+else
+  OUT="$OUT_DIR/oscar_api_check_${SERVER}_$(date +%Y-%m-%d_%H%M%S).txt"
+fi
 SUMMARY=""
 PROBLEMS=0
 
@@ -405,5 +413,5 @@ say "Finished: $(date '+%Y-%m-%d %H:%M:%S %Z')"
 
 echo
 [ "$PROBLEMS" -eq 0 ] || echo "Some items were skipped or failed: see above, or RUN SUMMARY at the end of the file."
-echo "Saved: $OUT"
+if [ "$OUT_DIR" = - ]; then cat "$OUT" >&3; else echo "Saved: $OUT"; fi
 exit "$PROBLEMS"
