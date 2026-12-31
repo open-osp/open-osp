@@ -13,7 +13,8 @@
 # saved there. Signs in with DB_ADMIN_USER and DB_ADMIN_PASSWORD from local.env
 # (created by ./openosp dbadmin).
 #
-# Read-only: every statement sent is a SELECT, EXPLAIN, SHOW or a session-only SET.
+# Read-only: every statement sent is a SELECT, EXPLAIN, SHOW or a session-only SET,
+# and every connection is set to read-only, so the database refuses any change.
 # Query 10 (full details of one role) is left out on purpose.
 # Queries 1 and 11 read the big log table. Each one runs only if its EXPLAIN
 # uses the datetime index and estimates fewer than MAX_ROWS rows.
@@ -284,9 +285,23 @@ first_error() {   # the first ERROR line, or the first line if there is none (cl
 }
 
 db() {   # SQL on stdin; tab-separated output with headers. Extra options in "$@".
-  # MYSQL_PWD keeps the password out of the process list.
+  # MYSQL_PWD keeps the password out of the process list. If the read-only setting
+  # is refused, the client stops without running anything.
   MYSQL_PWD=$DB_PASSWORD "$CLIENT" --no-defaults --protocol=TCP --connect-timeout=10 \
+    --init-command="SET SESSION TRANSACTION READ ONLY" \
     --default-character-set=utf8 -h 127.0.0.1 -P 3306 -u "$DB_USER" --batch "$@"
+}
+
+clean() {   # make query results on stdin safe to view in a terminal or paste in a spreadsheet
+  # Some values can be set by outsiders (such as the IP, from X-Forwarded-For).
+  # Remove control characters, then put a ' before any value a spreadsheet could
+  # read as a formula. Plain numbers are left alone.
+  LC_ALL=C tr -d '\000-\010\013-\037\177' |
+    LC_ALL=C sed $'s/\xc2[\x80-\x9f]//g' |
+    LC_ALL=C awk 'BEGIN { FS = OFS = "\t" }
+      { for (i = 1; i <= NF; i++)
+          if ($i ~ /^ *["=+@-]/ && $i !~ /^-?[0-9]+(\.[0-9]+)?$/) $i = "\047" $i
+        print }'
 }
 
 say()  { printf '%s\n' "$*" >> "$OUT"; }
@@ -300,7 +315,7 @@ run_query() {   # run_query NUMBER
     rows=$(awk 'END { print (NR > 0 ? NR - 1 : 0) }' "$WORK/out")
     say "STATUS: OK, $rows row(s), $((SECONDS - start))s"
     say ""
-    cat "$WORK/out" >> "$OUT"
+    clean < "$WORK/out" >> "$OUT"
     note "query $n: OK, $rows row(s)"
   else
     say "STATUS: ERROR"
@@ -374,7 +389,7 @@ PROBLEMS=0
 # The container runs as root: give the report to the owner of the folder it is in.
 chown "$(stat -c '%u:%g' "$OUT_DIR" 2> /dev/null)" "$OUT" 2> /dev/null || true
 
-clinic=$(echo 'SELECT clinic_name FROM clinic LIMIT 1;' | db -N "$DB" 2> /dev/null) || clinic=""
+clinic=$(echo 'SELECT clinic_name FROM clinic LIMIT 1;' | db -N "$DB" 2> /dev/null | clean) || clinic=""
 version=$(echo 'SELECT VERSION();' | db -N 2> /dev/null) || version="unknown"
 say "OSCAR API CHECK"
 say "Container: $SERVER"

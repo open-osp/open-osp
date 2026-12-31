@@ -12,8 +12,9 @@ umask 077       # the reports contain staff details: readable only by this user
 
 RESULTS="$HOME/openosp-api-scan.txt"
 
-if ! touch "$RESULTS"; then
-    echo "ERROR: can't write to $RESULTS. Nothing was run." >&2
+# chmod as well: umask does not change a file that already exists.
+if ! touch "$RESULTS" || ! chmod 600 "$RESULTS"; then
+    echo "ERROR: can't write to $RESULTS or make it private. Nothing was run." >&2
     exit 2
 fi
 
