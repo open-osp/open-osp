@@ -26,3 +26,4 @@ tmp/
 local.env
 *.lrz
 
+oscar_api_check_*.txt

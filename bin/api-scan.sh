@@ -1,54 +1,46 @@
-#!/usr/bin/env bash
+#!/bin/bash
 #
-# oscar_api_check.sh - run the OpenOSP API / security / role checks on one or
-# more OSCAR databases and save all the results to one text file.
+# api-scan.sh - run the OpenOSP API / security / role checks
 #
-#   ./oscar_api_check.sh -p 3306                   one instance
-#   ./oscar_api_check.sh -p 3306,3307,3308         several instances
-#   ./oscar_api_check.sh -h                        all options
+# Runs INSIDE the db container, and checks only that container's database.
+# From the folder of each OpenOSP deployment:
 #
-# Uses the mysql/mariadb command on this machine if there is one. If not, it uses
-# the one inside the Docker container that publishes each port.
+#   docker compose exec db bash bin/api-scan.sh
+#
+# The deployment's folder is mounted in the container as /code, so the report is
+# saved there. Signs in with DB_ADMIN_USER and DB_ADMIN_PASSWORD from local.env
+# (created by ./openosp dbadmin).
 #
 # Read-only: every statement sent is a SELECT, EXPLAIN, SHOW or a session-only SET.
 # Query 10 (full details of one role) is left out on purpose.
 # Queries 1 and 11 read the big log table. Each one runs only if its EXPLAIN
 # uses the datetime index and estimates fewer than MAX_ROWS rows.
 
-set -u
+set -euo pipefail
 umask 077                       # output is readable only by the user running this
 
 MAX_ROWS=1000000                # skip a log query at or above this estimate
 TIME_LIMIT=60                   # seconds before the database stops any one query
 
-DB_HOST=127.0.0.1
-DB_USER=root
-DB_NAME=""
-PORTS=""
+ENV_FILE="local.env"
+
 OUT_DIR="."
 
 usage() {
   cat <<EOF
-Usage: $(basename "$0") -p PORT[,PORT...] [options]
+Usage: docker compose exec db bash bin/api-scan.sh [options]
 
-  -p PORTS   database port, or several separated by commas (required)
-  -u USER    database user                       (default: $DB_USER)
-  -H HOST    database host                       (default: $DB_HOST)
-  -d NAME    database name                       (default: find it automatically)
+Run it from the OpenOSP folder. It checks the database of that db container.
+
   -o DIR     folder for the output file          (default: current folder)
   -h         show this help
 
-You are asked for the password. If a port rejects it, you are asked again for
-that port only.
+Signs in with DB_ADMIN_USER and DB_ADMIN_PASSWORD from local.env.
 EOF
 }
 
-while getopts ":p:u:H:d:o:h" opt; do
+while getopts ":o:h" opt; do
   case "$opt" in
-    p) PORTS="$PORTS,$OPTARG" ;;
-    u) DB_USER=$OPTARG ;;
-    H) DB_HOST=$OPTARG ;;
-    d) DB_NAME=$OPTARG ;;
     o) OUT_DIR=$OPTARG ;;
     h) usage; exit 0 ;;
     :) echo "Option -$OPTARG needs a value." >&2; usage >&2; exit 2 ;;
@@ -57,31 +49,30 @@ while getopts ":p:u:H:d:o:h" opt; do
 done
 shift $((OPTIND - 1))
 if [ $# -gt 0 ]; then
-  echo "Unexpected: $*  (separate ports with commas, no spaces)" >&2; exit 2
+  echo "Unexpected: $*" >&2; exit 2
 fi
 
-PORTS=$(printf '%s' "$PORTS" | tr ',' ' ')
-if [ -z "${PORTS// /}" ]; then usage >&2; exit 2; fi
-for port in $PORTS; do
-  case "$port" in
-    *[!0-9]*) echo "Not a port number: $port" >&2; exit 2 ;;
-  esac
-done
-
-USE_DOCKER=0
-CONTAINER=""
+if [ ! -f /.dockerenv ]; then
+  echo "This script runs inside the db container. From the OpenOSP folder, use:" >&2
+  echo "  docker compose exec db bash bin/api-scan.sh" >&2; exit 2
+fi
 if ! CLIENT=$(command -v mariadb || command -v mysql); then
-  if ! command -v docker > /dev/null; then
-    echo "No mysql, mariadb or docker command found on this machine. Nothing was run." >&2; exit 2
-  fi
-  if [ "$DB_HOST" != 127.0.0.1 ]; then
-    echo "-H needs a mysql or mariadb command on this machine, and there isn't one. Nothing was run." >&2; exit 2
-  fi
-  if ! docker ps > /dev/null; then
-    echo "Can't use Docker as this user (see the message above). Nothing was run." >&2; exit 2
-  fi
-  USE_DOCKER=1
-  echo "No mysql command on this machine: using the one inside each database container."
+  echo "No mariadb or mysql command in this container. Is it the db container? Nothing was run." >&2; exit 2
+fi
+
+# Read one setting from local.env, in a subshell so nothing else leaks into this script.
+env_setting() {
+  ( set +u; unset "$1"; . "./$ENV_FILE" > /dev/null; printf '%s' "${!1}" )
+}
+
+if [ ! -r "$ENV_FILE" ]; then
+  echo "Can't read $ENV_FILE in $PWD. Nothing was run." >&2; exit 2
+fi
+DB_USER=$(env_setting DB_ADMIN_USER)
+DB_PASSWORD=$(env_setting DB_ADMIN_PASSWORD)
+if [ -z "$DB_USER" ] || [ -z "$DB_PASSWORD" ]; then
+  echo "DB_ADMIN_USER or DB_ADMIN_PASSWORD is not set in $ENV_FILE." >&2
+  echo "Run ./openosp dbadmin on the host to create them. Nothing was run." >&2; exit 2
 fi
 [ -d "$OUT_DIR" ] && [ -w "$OUT_DIR" ] || { echo "Can't write to folder: $OUT_DIR" >&2; exit 2; }
 
@@ -100,12 +91,20 @@ ORDER BY events DESC;
 SQL
 }
 
-TITLE_2="Admin accounts that can sign in, flagged"
+# How OSCAR decides who can sign in (used by queries 2 and 8):
+#   Web login:  refused if the provider is inactive (status 0), or if b_ExpireSet
+#               is 1 and the expiry date is missing or has been reached.
+#   SOAP login: refused only if there is an expiry date and it has been reached.
+#               It ignores b_ExpireSet and the provider's status.
+
+TITLE_2="Admin accounts, whether they can sign in, flagged"
 sql_2() { cat <<'SQL'
 SELECT r.provider_no, p.last_name, p.first_name, p.provider_type, p.ohip_no,
        CASE p.status WHEN '1' THEN 'Active' WHEN '0' THEN 'Inactive' ELSE COALESCE(p.status, '(none)') END AS provider_status,
        pr.primary_role, s.security_no, s.user_name, s.b_ExpireSet, s.date_ExpireDate,
-       CASE WHEN s.date_ExpireDate IS NOT NULL AND s.date_ExpireDate <= CURDATE() THEN 'Expired' ELSE 'Can sign in' END AS login_status,
+       CASE WHEN p.status = '0' THEN 'Inactive'
+            WHEN s.b_ExpireSet = 1 AND (s.date_ExpireDate IS NULL OR s.date_ExpireDate <= CURDATE()) THEN 'Expired'
+            ELSE 'Can sign in' END AS login_status,
        r.lastUpdateDate AS admin_role_changed,
        tk.rest_tokens, tk.last_token,
        CONCAT_WS(', ',
@@ -114,7 +113,8 @@ SELECT r.provider_no, p.last_name, p.first_name, p.provider_type, p.ohip_no,
          IF(p.provider_type = 'doctor' AND COALESCE(p.ohip_no, '') = '', 'doctor type, no billing no.', NULL),
          IF(CONCAT_WS(' ', s.user_name, p.last_name, p.first_name) REGEXP 'cortico|wtw|waive|api|bot|auto|integr|test|vendor|support|oscar', 'name match', NULL),
          IF(r.lastUpdateDate >= NOW() - INTERVAL 90 DAY, 'admin granted/changed <90d', NULL)
-       ) AS flags
+       ) AS flags,
+       CASE WHEN s.date_ExpireDate <= CURDATE() THEN 'Expired' ELSE 'Can sign in' END AS soap_login_status
 FROM secUserRole r
 JOIN provider p ON p.provider_no = r.provider_no
 JOIN security s ON s.provider_no = r.provider_no
@@ -126,7 +126,7 @@ LEFT JOIN (SELECT pp.provider_no, GROUP_CONCAT(DISTINCT sr.role_name) AS primary
 LEFT JOIN (SELECT providerNo, COUNT(*) AS rest_tokens, FROM_UNIXTIME(MAX(issued)) AS last_token
            FROM ServiceAccessToken GROUP BY providerNo) tk ON tk.providerNo = r.provider_no
 WHERE r.role_name = 'admin'
-ORDER BY (flags = ''), (login_status = 'Expired'), (p.status = '1') DESC, r.provider_no;
+ORDER BY (flags = ''), (login_status <> 'Can sign in' AND soap_login_status <> 'Can sign in'), (p.status = '1') DESC, r.provider_no;
 SQL
 }
 
@@ -207,11 +207,14 @@ TITLE_8="Users and their roles (Tab: Roles - users)"
 sql_8() { cat <<'SQL'
 SELECT p.provider_no, p.last_name, p.first_name, p.provider_type,
        CASE p.status WHEN '1' THEN 'Active' WHEN '0' THEN 'Inactive' ELSE COALESCE(p.status, '(none)') END AS provider_status,
-       MAX(s.date_ExpireDate IS NULL OR s.date_ExpireDate > CURDATE()) AS can_sign_in,
+       MAX(CASE WHEN p.status = '0' THEN 0
+                WHEN s.b_ExpireSet = 1 AND (s.date_ExpireDate IS NULL OR s.date_ExpireDate <= CURDATE()) THEN 0
+                ELSE 1 END) AS can_sign_in,
        GROUP_CONCAT(DISTINCT ur.role_name ORDER BY ur.role_name) AS roles,
        pr.primary_role,
        MAX(ur.role_name = 'admin') AS has_admin,
-       (SELECT COUNT(*) FROM secObjPrivilege op WHERE op.roleUserGroup = p.provider_no AND op.objectName NOT LIKE '%$%') AS user_overrides
+       (SELECT COUNT(*) FROM secObjPrivilege op WHERE op.roleUserGroup = p.provider_no AND op.objectName NOT LIKE '%$%') AS user_overrides,
+       MAX(CASE WHEN s.date_ExpireDate <= CURDATE() THEN 0 ELSE 1 END) AS can_sign_in_soap
 FROM provider p
 JOIN security s ON s.provider_no = p.provider_no
 LEFT JOIN secUserRole ur ON ur.provider_no = p.provider_no
@@ -273,32 +276,19 @@ WORK=$(mktemp -d) || exit 2
 trap 'rm -rf "$WORK"' EXIT
 trap 'echo; echo "Stopped. Partial results: ${OUT:-none}" >&2; exit 130' INT TERM
 
-ask_password() {   # ask_password PROMPT -> writes a private client config file
-  local pw
-  printf '%s' "$1" >&2
-  IFS= read -rs pw || { echo >&2; echo "No password given." >&2; return 1; }
-  echo >&2
-  printf '%s' "$pw" > "$WORK/password"
-  pw=${pw//\\/\\\\}; pw=${pw//\"/\\\"}
-  printf '[client]\npassword="%s"\n' "$pw" > "$WORK/client.cnf"
+first_error() {   # the first ERROR line, or the first line if there is none (clients may warn first)
+  grep -m 1 '^ERROR' "$WORK/err" || head -n 1 "$WORK/err"
 }
 
 db() {   # SQL on stdin; tab-separated output with headers. Extra options in "$@".
-  if [ "$USE_DOCKER" -eq 1 ]; then
-    # "-e MYSQL_PWD" with no value passes it from the environment, so the
-    # password never appears in the process list.
-    MYSQL_PWD=$(cat "$WORK/password") docker exec -i -e MYSQL_PWD "$CONTAINER" \
-      "$CLIENT" --no-defaults --protocol=TCP --connect-timeout=10 \
-      --default-character-set=utf8 -h 127.0.0.1 -P "$INNER_PORT" -u "$DB_USER" --batch "$@"
-    return
-  fi
-  "$CLIENT" --defaults-file="$WORK/client.cnf" --protocol=TCP --connect-timeout=10 \
-    --default-character-set=utf8 -h "$DB_HOST" -P "$port" -u "$DB_USER" --batch "$@"
+  # MYSQL_PWD keeps the password out of the process list.
+  MYSQL_PWD=$DB_PASSWORD "$CLIENT" --no-defaults --protocol=TCP --connect-timeout=10 \
+    --default-character-set=utf8 -h 127.0.0.1 -P 3306 -u "$DB_USER" --batch "$@"
 }
 
 say()  { printf '%s\n' "$*" >> "$OUT"; }
 note() { SUMMARY="$SUMMARY
-port $port  $1"; printf '  %s\n' "$1"; }
+$1"; printf '  %s\n' "$1"; }
 
 run_query() {   # run_query NUMBER
   local n=$1 rows start
@@ -312,7 +302,7 @@ run_query() {   # run_query NUMBER
   else
     say "STATUS: ERROR"
     cat "$WORK/err" >> "$OUT"
-    note "query $n: ERROR - $(head -n 1 "$WORK/err")"
+    note "query $n: ERROR - $(first_error)"
     PROBLEMS=1
   fi
 }
@@ -320,7 +310,7 @@ run_query() {   # run_query NUMBER
 run_log_query() {   # run_log_query NUMBER - EXPLAIN first, run only if it passes
   local n=$1 found key rows why=""
   if ! { printf 'EXPLAIN '; "sql_$n"; } | db "$DB" > "$WORK/explain" 2> "$WORK/err"; then
-    why="EXPLAIN failed: $(head -n 1 "$WORK/err")"
+    why="EXPLAIN failed: $(first_error)"
   else
     # Find the columns by name: their order differs between MySQL and MariaDB.
     found=$(awk -F '\t' '
@@ -349,118 +339,60 @@ run_log_query() {   # run_log_query NUMBER - EXPLAIN first, run only if it passe
   run_query "$n"
 }
 
-find_container() {   # sets CONTAINER, INNER_PORT and CLIENT for $port, or sets WHY and fails
-  local names
-  CONTAINER=""
-  if ! names=$(docker ps --filter "publish=$port" --format '{{.Names}}' 2> "$WORK/err"); then
-    WHY="docker ps failed: $(head -n 1 "$WORK/err")"; return 1
-  fi
-  case $(printf '%s' "$names" | grep -c .) in
-    0) WHY="no running Docker container publishes port $port"; return 1 ;;
-    1) CONTAINER=$names ;;
-    *) WHY="several containers publish port $port: $(echo $names)"; return 1 ;;
-  esac
-  # Lines look like "3306/tcp -> 0.0.0.0:3307"; the port inside can differ.
-  INNER_PORT=$(docker port "$CONTAINER" 2> /dev/null |
-    awk -v p="$port" '{ n = split($NF, a, ":"); if (a[n] == p) { sub("/.*", "", $1); print $1; exit } }')
-  if [ -z "$INNER_PORT" ]; then
-    WHY="could not read the port mapping of container $CONTAINER"; return 1
-  fi
-  if ! CLIENT=$(docker exec "$CONTAINER" sh -c 'command -v mariadb || command -v mysql' 2> /dev/null < /dev/null); then
-    WHY="container $CONTAINER has no mysql or mariadb command (is it a database?)"; return 1
-  fi
-}
+stop() { echo "$1. Nothing was run." >&2; exit 2; }
 
-connect() {   # test the login; on a rejected password, ask once more for this port
-  echo 'SELECT 1;' | db > /dev/null 2> "$WORK/err" && return 0
-  grep -q 'ERROR 1045' "$WORK/err" || return 1
-  ask_password "  Password rejected. Password for $DB_USER on port $port: " || return 1
-  echo 'SELECT 1;' | db > /dev/null 2> "$WORK/err"
-}
-
-find_database() {   # sets DB, or sets WHY and fails
+find_database() {   # sets DB, or stops
   local list
-  if [ -n "$DB_NAME" ]; then DB=$DB_NAME; return 0; fi
-  if ! list=$(echo "SELECT table_schema FROM information_schema.tables
-      WHERE LOWER(table_name) = 'secuserrole' ORDER BY table_schema;" | db -N 2> "$WORK/err"); then
-    WHY="could not list databases: $(head -n 1 "$WORK/err")"; return 1
-  fi
+  list=$(echo "SELECT table_schema FROM information_schema.tables
+      WHERE LOWER(table_name) = 'secuserrole' ORDER BY table_schema;" | db -N 2> "$WORK/err") ||
+    stop "Could not connect as $DB_USER: $(first_error)"
   case $(printf '%s' "$list" | grep -c .) in
-    0) WHY="no OSCAR database found (no secUserRole table visible to $DB_USER)"; return 1 ;;
+    0) stop "No OSCAR database found (no secUserRole table visible to $DB_USER)" ;;
     1) DB=$list ;;
-    *) WHY="several OSCAR databases found: $(echo $list). Re-run this port with -d NAME"; return 1 ;;
+    *) stop "Several OSCAR databases found: $(echo $list)" ;;
   esac
 }
 
 # ------------------------------------------------------------------- main ---
 
-ask_password "Password for $DB_USER: " || exit 2
-cp "$WORK/client.cnf" "$WORK/first.cnf"
-cp "$WORK/password" "$WORK/first.password"
+find_database
 
 SERVER=$(hostname)
-[ "$DB_HOST" = 127.0.0.1 ] || SERVER=$DB_HOST
 OUT="$OUT_DIR/oscar_api_check_${SERVER}_$(date +%Y-%m-%d_%H%M%S).txt"
 SUMMARY=""
 PROBLEMS=0
 
 : > "$OUT" || exit 2
+# The container runs as root: give the report to the owner of the folder it is in.
+chown "$(stat -c '%u:%g' "$OUT_DIR" 2> /dev/null)" "$OUT" 2> /dev/null || true
+
+clinic=$(echo 'SELECT clinic_name FROM clinic LIMIT 1;' | db -N "$DB" 2> /dev/null) || clinic=""
+version=$(echo 'SELECT VERSION();' | db -N 2> /dev/null) || version="unknown"
 say "OSCAR API CHECK"
-say "Server:  $SERVER"
-say "Ports:   $(echo $PORTS)"
-say "Started: $(date '+%Y-%m-%d %H:%M:%S %Z')"
-say "Format:  tab-separated, first line of each result is the column names"
+say "Container: $SERVER"
+say "Clinic:    ${clinic:-(name not found)}"
+say "Database:  $DB ($version)"
+say "User:      $DB_USER"
+say "Started:   $(date '+%Y-%m-%d %H:%M:%S %Z')"
+say "Format:    tab-separated, first line of each result is the column names"
 
-for port in $PORTS; do
-  echo "Port $port"
+# MariaDB and MySQL use different settings for the time limit.
+LIMIT_SQL=""
+case $(echo "SHOW VARIABLES WHERE Variable_name IN ('max_statement_time','max_execution_time');" | db -N 2> /dev/null) in
+  *max_statement_time*) LIMIT_SQL="SET SESSION max_statement_time=$TIME_LIMIT;" ;;
+  *max_execution_time*) LIMIT_SQL="SET SESSION max_execution_time=$((TIME_LIMIT * 1000));" ;;
+  *) say ""; say "NOTE: this database version has no query time limit setting."
+     note "NOTE: no query time limit available on this database version" ;;
+esac
+
+for n in 1 2 3 4 5 6 7 8 9 11; do
+  title="TITLE_$n"
   say ""
-  say "################################################################"
-  say "# INSTANCE: $SERVER port $port"
-  cp "$WORK/first.cnf" "$WORK/client.cnf"
-  cp "$WORK/first.password" "$WORK/password"
-
-  WHY=""
-  if [ "$USE_DOCKER" -eq 1 ] && ! find_container; then
-    :   # WHY is set
-  elif ! connect; then
-    WHY="could not connect: $(head -n 1 "$WORK/err")"
-  else
-    find_database || true
-  fi
-  if [ -n "$WHY" ]; then
-    say "################################################################"
-    say ""
-    say "STATUS: INSTANCE SKIPPED - $WHY"
-    note "INSTANCE SKIPPED - $WHY"
-    PROBLEMS=1
-    continue
-  fi
-
-  clinic=$(echo 'SELECT clinic_name FROM clinic LIMIT 1;' | db -N "$DB" 2> /dev/null) || clinic=""
-  version=$(echo 'SELECT VERSION();' | db -N 2> /dev/null) || version="unknown"
-  say "# CLINIC:   ${clinic:-(name not found)}"
-  [ -z "$CONTAINER" ] || say "# CONTAINER: $CONTAINER"
-  say "# DATABASE: $DB ($version)"
-  say "################################################################"
-
-  # MariaDB and MySQL use different settings for the time limit.
-  LIMIT_SQL=""
-  case $(echo "SHOW VARIABLES WHERE Variable_name IN ('max_statement_time','max_execution_time');" | db -N 2> /dev/null) in
-    *max_statement_time*) LIMIT_SQL="SET SESSION max_statement_time=$TIME_LIMIT;" ;;
-    *max_execution_time*) LIMIT_SQL="SET SESSION max_execution_time=$((TIME_LIMIT * 1000));" ;;
-    *) say ""; say "NOTE: this database version has no query time limit setting."
-       note "NOTE: no query time limit available on this database version" ;;
+  say "=== QUERY $n: ${!title} ==="
+  case "$n" in
+    1|11) run_log_query "$n" ;;
+    *)    run_query "$n" ;;
   esac
-
-  for n in 1 2 3 4 5 6 7 8 9 11; do
-    title="TITLE_$n"
-    say ""
-    say "=== QUERY $n: ${!title} ==="
-    case "$n" in
-      1|11) run_log_query "$n" ;;
-      *)    run_query "$n" ;;
-    esac
-  done
 done
 
 say ""
